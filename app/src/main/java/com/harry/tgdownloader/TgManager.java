@@ -48,6 +48,7 @@ public class TgManager {
         final String name;
         final String key;
         int lastPercent = -10;
+        long lastProgress = System.currentTimeMillis();
 
         Item(int fileId, String name, String key) {
             this.fileId = fileId;
@@ -75,6 +76,15 @@ public class TgManager {
                 client.send(new TdApi.GetMe(), result -> lastActivity = System.currentTimeMillis());
                 if (idle > 10L * 60 * 1000) {
                     log("No activity for " + (idle / 60000) + " min. Check the internet connection.");
+                }
+                // Watchdog: if the current file has made no progress for 3 minutes, ask TDLib again.
+                synchronized (TgManager.this) {
+                    Item stuck = active;
+                    if (stuck != null && System.currentTimeMillis() - stuck.lastProgress > 3L * 60 * 1000) {
+                        stuck.lastProgress = System.currentTimeMillis();
+                        log("No progress on " + stuck.name + " for 3 min. Restarting the download.");
+                        requestDownload(stuck);
+                    }
                 }
             }
             heartbeat.postDelayed(this, 2L * 60 * 1000);
@@ -597,9 +607,15 @@ public class TgManager {
         }
         final Item started = queue.poll();
         active = started;
+        started.lastProgress = System.currentTimeMillis();
         log("Downloading: " + started.name);
+        requestDownload(started);
+    }
+
+    /** Asks TDLib to download the file. TDLib resumes a partly downloaded file. */
+    private void requestDownload(Item item) {
         TdApi.DownloadFile request = new TdApi.DownloadFile();
-        request.fileId = started.fileId;
+        request.fileId = item.fileId;
         request.priority = 32;
         request.offset = 0;
         request.limit = 0;
@@ -607,9 +623,9 @@ public class TgManager {
         client.send(request, result -> {
             if (result instanceof TdApi.Error) {
                 synchronized (TgManager.this) {
-                    log("Download failed: " + started.name + " - " + ((TdApi.Error) result).message);
-                    inFlight.remove(started.key);
-                    if (active == started) {
+                    log("Download failed: " + item.name + " - " + ((TdApi.Error) result).message);
+                    inFlight.remove(item.key);
+                    if (active == item) {
                         active = null;
                     }
                     pump();
@@ -622,6 +638,7 @@ public class TgManager {
         if (active == null || file.id != active.fileId || file.local == null) {
             return;
         }
+        active.lastProgress = System.currentTimeMillis();
         if (file.size > 0) {
             int percent = (int) (file.local.downloadedSize * 100L / file.size);
             if (percent >= active.lastPercent + 10 && !file.local.isDownloadingCompleted) {
